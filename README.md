@@ -1,197 +1,157 @@
-# baruch-backend
+# Baruch Backend
 
-**Baruch** helps shoppers find the best product for their need and compare its price across
-Peruvian stores. Named after Baruch Spinoza — it cuts through store marketing to reveal the
-true value of a product.
+Baruch reúne productos de tiendas peruanas, agrupa sus publicaciones en productos canónicos y ofrece búsqueda y comparación de precios mediante una API HTTP.
 
-This repository is the **backend monorepo**. The web frontend lives in a separate repo
-(`baruch-web`) and talks to these services over HTTP only.
+El frontend se mantiene en [CompraInteligente V2](https://github.com/Robertuni05/CompraInteligente). Este repositorio contiene el scraper, el procesamiento y la API; el nombre interno de los paquetes y de la base de datos sigue siendo `presio`.
 
----
+## Estructura y responsabilidades
 
-## Monorepo Layout
-
-```
+```text
 baruch-backend/
 ├── apps/
-│   ├── baruch-scraper/        # Scrapy spiders + nodriver fetcher → writes product table
-│   ├── baruch-api/            # FastAPI read-only service → search + price compare
-│   └── baruch-advisor-api/    # (planned) LLM "Asesor" layer → conversational advice
+│   ├── baruch-scraper/       # Recolección y escritura de publicaciones
+│   ├── baruch-processing/    # Agrupación y asociación con productos canónicos
+│   └── baruch-api/           # Búsqueda y comparación por HTTP
 └── packages/
-    └── db/                    # shared schema, migrations, dbdiagram source
+    └── db/                  # Migraciones y diagrama de la base
 ```
 
-Each app is independently deployable (own dependencies, own container). Folder boundaries
-enforce single responsibility — the scraper never serves HTTP, the API never writes.
+| Componente | Tecnologías | Acceso a datos |
+|---|---|---|
+| `baruch-scraper` | Scrapy, Playwright, nodriver | Inserta o actualiza `product` |
+| `baruch-processing` | Python, rapidfuzz, MySQL Connector | Crea canónicos y actualiza las asociaciones de `product` |
+| `baruch-api` | FastAPI, Uvicorn, rapidfuzz, MySQL Connector | Lee el catálogo; no modifica las tablas |
 
-| App | Stack | Responsibility | Reads / Writes |
-|---|---|---|---|
-| `baruch-scraper` | Scrapy, scrapy-playwright, nodriver | Collect raw prices | Writes `product` |
-| `baruch-api` | FastAPI, rapidfuzz | Search + compare endpoints | Reads all, writes nothing |
-| `baruch-advisor-api` | FastAPI, Anthropic SDK *(planned)* | AI advisor over the catalog | Calls catalog-api |
+La capa de asesor conversacional es una idea futura; no existe una aplicación `baruch-advisor-api` en el árbol actual.
 
----
+## Requisitos e instalación
 
-## Installation
-
-### 1. Create Conda Environment
+Usa Python 3.11 y una instancia de MySQL con las tablas del proyecto. Por ejemplo, con Conda:
 
 ```bash
 conda create --name presio python=3.11
 conda activate presio
-conda install pip
-```
-
-### 2. Install Dependencies
-
-```bash
-# Scraper
-conda install Scrapy
-pip install scrapy-playwright mysql-connector-python pyyaml nodriver
-playwright install
-
-# API
 pip install -r apps/baruch-api/requirements.txt
+pip install -r apps/baruch-processing/requirements.txt
 ```
 
----
-
-## apps/baruch-scraper
-
-Collects product data and upserts into the `product` table (`canonical_id` stays `NULL`
-until the matching pipeline runs).
-
-**Stores:** Plaza Vea (REST/VTEX API), Wong (Playwright browser), Falabella (nodriver — bypasses
-Cloudflare Bot Management).
-
-Categories and store URLs are defined in `apps/baruch-scraper/config.yaml`.
-Available categories: `tecnologia`, `higiene_y_belleza`, `electrohogar`, `mascotas`, `despensa`.
-
-### Run (from inside the scraper directory)
+Para trabajar con el scraper, instala además:
 
 ```bash
-cd apps/baruch-scraper
-
-# Plaza Vea (REST API, fast)
-conda run -n presio python main.py --supermarket plazavea --category tecnologia --loglevel INFO 2>&1 | tee server.log
-
-# Wong (Playwright, 45+ min for all categories)
-conda run -n presio python main.py --supermarket wong --category tecnologia --loglevel INFO 2>&1 | tee server.log
-
-# Falabella (standalone nodriver fetcher — not a Scrapy spider)
-conda run -n presio python -m fetchers.falabella_fetcher --category tecnologia --max-pages 1
+pip install scrapy scrapy-playwright mysql-connector-python pyyaml nodriver
+playwright install chromium
 ```
 
-### Spider arguments
+### Base de datos
 
-| Argument | Default | Description |
-|---|---|---|
-| `--supermarket` | `wong` | Spider to run (`wong`, `plazavea`, `falabella`) |
-| `--category` | all | Category name or id to scrape |
-| `--loglevel` | `INFO` | Log level |
-| `--max-pages` | unlimited | Max pages per category |
-| `--max-scrolls` | `7` | Max scroll attempts per page (wong only) |
-| `--no-change-limit` | `5` | Stop after N scrolls with no new products (wong only) |
+La API utiliza estas variables de entorno:
 
----
+| Variable | Uso |
+|---|---|
+| `BARUCH_DB_HOST` | Host de MySQL |
+| `BARUCH_DB_USER` | Usuario |
+| `BARUCH_DB_PASSWORD` | Contraseña |
+| `BARUCH_DB_NAME` | Nombre de la base; localmente se usa `presio` |
 
-## apps/baruch-api
+Consulta [la configuración y ejecución de la API](apps/baruch-api/README.md). La aplicación no carga automáticamente un archivo `.env`; exporta las variables en el proceso o configúralas en el alojamiento.
 
-Read-only FastAPI service. Loads `canonical_product` into memory at startup and serves
-fuzzy search + price comparison.
+El scraper y el procesamiento conservan configuraciones de conexión propias. Las variables `BARUCH_DB_*` están implementadas en la API; no asumas que configuran los otros componentes. Revisa `apps/baruch-processing/db.py`, `apps/baruch-scraper/presio/pipelines.py` y el fetcher que vayas a ejecutar.
 
-### Run (from inside the api directory)
+### Esquema y migraciones
+
+- `packages/db/presio_dbdiagram.dbml` describe el modelo.
+- `migration_001.sql` crea `canonical_product`, amplía `product` y crea la antigua tabla `product_match`.
+- `migration_002.sql` traslada los campos de matching a `product` y elimina `product_match`.
+
+Estas migraciones requieren una base existente con `store`, `category` y `product`; no constituyen una instalación completa desde cero. Revisa el esquema antes de aplicarlas: contienen cambios que no se pueden repetir indiscriminadamente.
+
+El modelo actual usa:
+
+| Tabla | Contenido principal |
+|---|---|
+| `store` | Identificador y nombre de tienda |
+| `category` | Identificador y nombre de categoría |
+| `canonical_product` | Nombre canónico y categoría |
+| `product` | Publicación de tienda, precios, moneda, URL, `canonical_id`, `match_score`, `match_status` y fechas |
+
+La clave del producto de tienda combina `id` y `store_id`. La asociación al canónico está en `product`; la API no utiliza la antigua tabla `product_match`.
+
+## Recolección
+
+Las tiendas y categorías se definen en `apps/baruch-scraper/config.yaml`: Plaza Vea, Wong y Falabella; categorías `tecnologia`, `higiene_y_belleza`, `electrohogar`, `mascotas` y `despensa`.
+
+Ejecuta desde `apps/baruch-scraper` con el entorno activado:
 
 ```bash
-cd apps/baruch-api
-conda run -n presio uvicorn main:app --reload
+python main.py --supermarket plazavea --category tecnologia --loglevel INFO
+python main.py --supermarket wong --category tecnologia --max-pages 1
+python -m fetchers.falabella_fetcher --category tecnologia --max-pages 1
 ```
 
-### Endpoints
+`main.py` también registra un spider de Falabella. El fetcher independiente usa nodriver y tiene una ruta de Chromium fija en su función `main`; ajústala al equipo antes de ejecutarlo.
 
-```
-GET /api/products/search?q=<query>&limit=5
-    → top canonical product matches (rapidfuzz token_sort_ratio)
+| Argumento de `main.py` | Valor predeterminado |
+|---|---|
+| `--supermarket` | `wong` |
+| `--category` | Todas las categorías |
+| `--max-pages` | Sin límite |
+| `--max-scrolls` | `5` |
+| `--no-change-limit` | `5` |
+| `--output` | `out.json` |
+| `--loglevel` | `INFO` |
 
-GET /api/products/{canonical_id}/compare
-    → canonical product + price listings per store (auto_matched only)
-```
+Las publicaciones nuevas quedan pendientes de asociación hasta ejecutar el procesamiento.
 
-Example:
+## Procesamiento y matching
+
+Desde `apps/baruch-processing`:
 
 ```bash
-curl "http://localhost:8000/api/products/search?q=laptop%20hp%2016GB&limit=5"
-curl "http://localhost:8000/api/products/1/compare"
+python -m match.run_match
 ```
 
----
+El comando recorre las categorías y procesa publicaciones con `canonical_id IS NULL`. Compara sus nombres mediante `rapidfuzz.fuzz.token_sort_ratio`, crea grupos y guarda las asociaciones en MySQL. Es una operación que modifica datos.
 
-## Database
+| Similitud entre publicaciones | Resultado |
+|---|---|
+| `>= 0.85` | Asociación `auto_matched` |
+| `>= 0.65` y `< 0.85` | Asociación `needs_review` |
+| `< 0.65` | No asocia ese par |
 
-MySQL, local (`localhost`, user `root`, db `presio`). Schema source of truth:
-`packages/db/migration_001.sql`. Visual diagram: import `packages/db/presio_dbdiagram.dbml`
-at [dbdiagram.io](https://dbdiagram.io/d).
+El primer producto de un grupo se convierte en su canónico y se asocia con puntuación `1.0`. Los productos sin otro candidato suficiente quedan sin canónico. La implementación compara las publicaciones pendientes entre sí, sin buscar contra todos los canónicos existentes; no debe interpretarse como una deduplicación global del catálogo. El orden de los registros puede afectar la agrupación.
 
-### Tables
+## API de catálogo
 
-```sql
-store             (id, name)
-category          (id, name)                          -- snake_case ASCII names
+Desde la raíz del repositorio:
 
-product           (id, store_id,                      -- PK: (id, store_id)
-                   name, category_id,
-                   regular_price, online_price,
-                   discount_pct, currency, url,
-                   canonical_id,                       -- FK → canonical_product, nullable
-                   match_score, match_status,          -- nullable until matched
-                   matched_at,                         -- match_status: auto_matched | needs_review
-                   created_at, updated_at)
-
-canonical_product (id, name, category_id, created_at) -- FULLTEXT index on name
+```bash
+python -m uvicorn main:app --app-dir apps/baruch-api --reload --port 8000
 ```
 
-### Seed data
+| Endpoint | Función |
+|---|---|
+| `GET /api/products/search?q=<texto>&limit=5` | Busca nombres canónicos sin distinguir mayúsculas y minúsculas |
+| `GET /api/products/{canonical_id}/compare` | Devuelve publicaciones `auto_matched` e imagen del producto |
 
-```sql
-INSERT INTO store (id, name) VALUES (1, 'Plaza Vea'), (2, 'Wong'), (3, 'Falabella');
+Documentación interactiva local: `http://localhost:8000/docs` y `http://localhost:8000/redoc`.
 
-INSERT INTO category (id, name) VALUES
-  (1, 'tecnologia'),
-  (2, 'higiene_y_belleza'),
-  (3, 'electrohogar'),
-  (4, 'mascotas'),
-  (5, 'despensa');
+La comparación incluye `image_url`, que puede ser `null`. La API intenta obtenerla de los metadatos de la página de la oferta con menor precio efectivo; no guarda esa imagen en MySQL. Los precios proceden de la base de datos, no de una consulta de precios en vivo a la tienda.
+
+Consulta el [README de la API](apps/baruch-api/README.md) para los contratos de respuesta, errores, cachés, CORS y despliegue.
+
+## Flujo de datos y operación
+
+```text
+Scraper -> product sin canonical_id
+Procesamiento -> canonical_product y asociaciones en product
+API -> búsqueda y comparación HTTP
+CompraInteligente V2 -> resultados, detalle y enlaces a tiendas
 ```
 
-### Data flow
+La API carga los nombres canónicos al iniciar. Después de un procesamiento que cree canónicos, reiníciala para que aparezcan en la búsqueda. Las comparaciones consultan los precios guardados en MySQL en cada petición; su vigencia depende de la última recolección.
 
-```
-[Admin seeds canonical_product manually]
+La búsqueda puede devolver coincidencias poco relevantes porque no aplica un corte mínimo de similitud. La comparación excluye `needs_review` y puede tener cero, una o varias ofertas. Una comparación entre tiendas requiere ofertas de al menos dos tiendas distintas.
 
-baruch-scraper      → product (canonical_id = NULL)
-(matching pipeline) → product.canonical_id, match_score, match_status, matched_at  (being reworked, not currently runnable)
-baruch-api          → reads only, serves search + compare
-baruch-advisor-api  → calls baruch-api as tools (planned)
-```
+## Validación
 
----
-
-## Matching Thresholds
-
-| Score | Status | Action |
-|---|---|---|
-| >= 0.85 | `auto_matched` | Set `product.canonical_id` + `match_status` |
-| 0.65 – 0.84 | `needs_review` | Set `product.canonical_id` + `match_status`, queue for manual review |
-| < 0.65 | skip | No row inserted |
-
-Algorithm: `rapidfuzz.fuzz.token_sort_ratio` — handles word-order differences across stores.
-
----
-
-## References
-
-- [Scrapy Documentation](https://docs.scrapy.org/en/latest/intro/tutorial.html)
-- [scrapy-playwright](https://github.com/scrapy-plugins/scrapy-playwright)
-- [nodriver](https://github.com/ultrafunkamsterdam/nodriver) — Cloudflare-resistant browser automation
-- [FastAPI](https://fastapi.tiangolo.com/)
-- [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz)
+La ejecución de la API requiere conexión a MySQL desde el arranque. Para comprobar la integración, inicia la API, busca un nombre conocido y usa uno de sus IDs en `/compare`. Verifica también los casos sin ofertas y los errores de conexión desde el frontend. Una comprobación de sintaxis no valida la base de datos, el scraping ni las páginas externas.
